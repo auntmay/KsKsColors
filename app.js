@@ -1,0 +1,366 @@
+'use strict'
+const $=id=>document.getElementById(id), app=$('app'), dlg=$('dialog')
+const paths={
+ pen:'M4 16 17 3Q18 2 19 3L21 5Q22 6 21 7L8 20 2 22Z M14 6 18 10 M4 16 8 20',
+ home:'M2 11 12 2 22 11 M5 9V21H10V15H14V21H19V9',
+ books:'M12 6Q7 2 2 5V20Q7 17 12 21Q17 17 22 20V5Q17 2 12 6V21',
+ art:'M2 4H22V20H2Z M3 18 9 11 14 16 17 13 22 18 M16 8h1v1h-1Z',
+ back:'M15 4 7 12 15 20', undo:'M9 5 3 11 9 17 M3 11H15Q21 11 21 16V19',
+ redo:'M15 5 21 11 15 17 M21 11H9Q3 11 3 16V19',more:'M5 12h.2M12 12h.2M19 12h.2',
+ gear:'M10 2H14L15 5 18 6 21 6 23 10 20 12 21 16 18 20 15 19 14 22H10L9 19 6 20 3 18 3 15 1 12 3 9 3 6 7 6 9 5Z M16 12A4 4 0 1 1 8 12A4 4 0 1 1 16 12',
+ fit:'M3 9V3H9 M15 3H21V9 M21 15V21H15 M9 21H3V15',
+ erase:'M3 14 14 3 22 11 12 21H10Z M7 10 15 18M12 21H22'
+}
+const icon=k=>'<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+paths[k]+'" style="'+(k==='more'?'stroke-width:4':'')+'"/></svg>'
+const esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+const btn=(a,t,cl='',label='')=>'<button data-a="'+a+'" class="'+cl+'" '+(label?'aria-label="'+label+'"':'')+'>'+t+'</button>'
+const ib=(a,i,t)=>btn(a,icon(i),'',t)
+const meter=(v,t=v+'%')=>'<div class="meter"><progress max="100" value="'+v+'"></progress><span>'+t+'</span></div>'
+let timer,db,books=[],states={},prefs={light:true,size:32,auto:true,font:18},screen='home',current,filter=0,sort='default',game,prev,serial=0
+function toast(s){$('toast').textContent=s;clearTimeout(timer);timer=setTimeout(()=>$('toast').textContent='',2500)}
+function modal(t,s){dlg.innerHTML='<div class="row"><h3>'+esc(t)+'</h3>'+btn('close','Готово')+'</div>'+s;dlg.showModal()}
+function write(entries){
+ return new Promise((ok,no)=>{
+ const tx=db.transaction('data','readwrite'),os=tx.objectStore('data')
+ for(const [k,v] of entries)v===null?os.delete(k):os.put(v,k)
+ tx.oncomplete=ok;tx.onabort=()=>no(tx.error)
+ })
+}
+function persist(k,v){write([[k,v]]).catch(()=>toast('Ошибка сохранения. Экспортируйте альбом.'))}
+function unpack(s){
+ const raw=atob(s),a=new Uint8Array(raw.length)
+ for(let i=0;i<a.length;i++)a[i]=raw.charCodeAt(i)
+ return a
+}
+function pack(a){let s='';for(let i=0;i<a.length;i+=16000)s+=String.fromCharCode(...a.subarray(i,i+16000));return btoa(s)}
+function decode(p){
+ const raw=unpack(p.map),a=new Uint16Array(p.w*p.h),v=new DataView(raw.buffer)
+ let j=0
+ for(let i=0;i<raw.length;i+=4){
+ const len=v.getUint16(i,true),id=v.getUint16(i+2,true)
+ if(!len||id>=p.areas.length||j+len>a.length)throw Error()
+ a.fill(id,j,j+len);j+=len
+ }
+ if(j!==a.length)throw Error()
+ return a
+}
+const key=(b,p)=>b.id+'/'+p.id
+const state=(b,p)=>states[key(b,p)]||{}
+const pages=()=>books.flatMap(b=>b.pages.map(p=>({b,p,s:state(b,p)})))
+const recent=()=>pages().filter(x=>x.s.at).sort((a,b)=>b.s.at-a.s.at)
+const pct=(n,total)=>n>=total?100:Math.min(99,Math.floor(n*100/total))
+function picture(url){let i=new Image();i.src=url;return i.decode().then(()=>i)}
+async function importBook(f){
+ if(!f)return
+ try{
+ if(f.size>80000000)throw Error()
+ const input=JSON.parse(await f.text()),{id,name,cover,format}=input
+ const validID=x=>typeof x==='string'&&/^[a-zA-Z0-9_-]{1,60}$/.test(x)
+ const title=x=>typeof x==='string'&&x.length>0&&x.length<=120
+ const image=x=>typeof x==='string'&&/^data:image\/(webp|png|jpeg);base64,[A-Za-z0-9+/]+=*$/.test(x)
+ if(format!=='KsKsColors/1'||!validID(id)||!title(name)||!Array.isArray(input.pages)||!input.pages.length||input.pages.length>100||cover&&!image(cover))throw Error()
+ let b={id,name,cover,format,pages:[]},updates=[],data={}
+ for(const p of input.pages){
+ const {w,h,colors,areas}=p
+ if(!validID(p.id)||b.pages.some(t=>t.id===p.id)||!title(p.name)||![w,h].every(z=>Number.isInteger(z)&&z>=16&&z<=3000)||w*h>4000000||!image(p.image)||!Array.isArray(colors)||colors.length>160||!colors.every(c=>/^#[0-9a-f]{6}$/i.test(c))||!Array.isArray(areas)||areas.length<2||areas.length>3000||!areas.slice(1).every(([c,x,y])=>[c,x,y].every(Number.isInteger)&&c>0&&c<colors.length&&x>=0&&x<w&&y>=0&&y<h))throw Error()
+ const m=decode(p),im=await picture(p.image)
+ if(im.width!==w||im.height!==h||areas.slice(1).some(([,x,y],j)=>m[y*w+x]!==j+1))throw Error()
+ b.pages.push({w,h,colors,areas,id:p.id,name:p.name,map:p.map,image:p.image})
+ const k=key(b,p),s=input.progress?.[p.id]
+ if(s?.bits){
+ let bits=unpack(s.bits)
+ if(bits.length!==Math.ceil(w*h/8))throw Error()
+ let n=0,total=0
+ for(let i=0;i<m.length;i++)if(m[i]){total++;if(has(bits,i))n++}
+ data[k]={bits:s.bits,at:Number(s.at)||Date.now(),pct:pct(n,total)}
+ }
+ }
+ const old=books.find(t=>t.id===id)
+ if(old&&!confirm('Заменить альбом «'+old.name+'» и его прогресс данными из файла?'))return
+ if(old)for(let p of old.pages)updates.push([key(old,p),null])
+ updates.push(['book:'+id,b],...Object.entries(data))
+ await write(updates)
+ if(old)for(let p of old.pages)delete states[key(old,p)]
+ Object.assign(states,data);books=[b,...books.filter(t=>t!==old)]
+ current=b;filter=0;show('album');toast('Альбом добавлен')
+ }catch(e){console.error(e);toast('Не удалось открыть альбом. Проверьте файл и свободное место.')}
+}
+function download(url,name){const a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove()}
+function backup(b){
+ const progress=Object.fromEntries(b.pages.map(p=>[p.id,state(b,p)]))
+ let url=URL.createObjectURL(new Blob([JSON.stringify({...b,progress})],{type:'application/octet-stream'}))
+ download(url,b.id+'-backup.colorbook');setTimeout(()=>URL.revokeObjectURL(url),60000)
+}
+const count=b=>b.pages.filter(p=>state(b,p).pct===100).length
+const level=p=>p.areas.length>90?3:p.areas.length>35?2:1
+const has=(bits,i)=>bits[i>>3]&(1<<(i&7))
+// Adjacent color regions can share a boundary with no ink in the original frame.
+function blankPixel(g,i){
+ const {map,p}=g,id=map[i],w=p.w
+ if((i%w&&map[i-1]&&map[i-1]!==id)||(i>=w&&map[i-w]&&map[i-w]!==id))return 0xff80776f
+ return g.tint===p.areas[id][0]?0xffffe8d4:0xffffffff
+}
+function sheet(p,s,img){
+ const map=decode(p),canvas=document.createElement('canvas'),n=map.length
+ canvas.width=p.w;canvas.height=p.h
+ const ctx=canvas.getContext('2d',{willReadFrequently:true})
+ ctx.drawImage(img,0,0)
+ const pixels=ctx.getImageData(0,0,p.w,p.h),out=new Uint32Array(pixels.data.buffer),orig=out.slice()
+ const bits=s.bits?unpack(s.bits):new Uint8Array(Math.ceil(n/8)),left=new Int32Array(p.areas.length),sizes=left.slice()
+ let total=0,painted=0;const blank={map,p,tint:0}
+ for(let i=0;i<n;i++){
+ let id=map[i]
+ if(!id)continue
+ total++;sizes[id]++
+ if(has(bits,i))painted++
+ else{left[id]++;out[i]=blankPixel(blank,i)}
+ }
+ return {map,canvas,ctx,pixels,out,orig,bits,left,sizes,total,painted,p}
+}
+function numbers(g,ctx,font){
+ ctx.font='600 '+font+'px Arial';ctx.textAlign='center';ctx.textBaseline='middle'
+ ctx.lineWidth=3;ctx.strokeStyle='#ffffffd9';ctx.fillStyle='#484852'
+ g.p.areas.forEach(([c,x,y],j)=>{if(g.left[j]){ctx.strokeText(c,x,y);ctx.fillText(c,x,y)}})
+}
+async function thumbnails(list){
+ const seq=serial
+ for(let el of document.querySelectorAll('img[data-i]')){
+ if(serial!==seq)return
+ let {b,p,s}=list[+el.dataset.i]
+ try{
+ const img=await picture(p.image)
+ if(serial!==seq)return
+ const g=sheet(p,s,img)
+ g.ctx.putImageData(g.pixels,0,0);numbers(g,g.ctx,18)
+ el.src=g.canvas.toDataURL('image/webp',.82)
+ }catch{el.alt='Ошибка изображения'}
+ }
+}
+let shown=[]
+function preview(x){return '<img alt="'+esc(x.p.name)+'" data-i="'+(shown.push(x)-1)+'">'}
+function card(x){
+ const l=level(x.p),v=x.s.pct
+ return btn('open:'+key(x.b,x.p),'<div class="thumb">'+preview(x)+(v===100?'<span class="badge done">✓</span>':x.s.at?'<span class="badge">'+v+'%</span>':'')+'</div><div class="caption"><span class="ellipsis">'+esc(x.p.name)+'</span><span class="stars" aria-label="Сложность '+l+'">'+'★'.repeat(l)+'<i>'+'★'.repeat(3-l)+'</i></span></div>','card')
+}
+function grid(list){return list.length?'<div class="grid">'+list.map(card).join('')+'</div>':'<div class="empty">Здесь пока нет работ<br>'+btn('books','Перейти к альбомам')+'</div>'}
+function listBooks(q=''){
+ $('list').innerHTML=books.filter(b=>b.name.toLowerCase().includes(q.toLowerCase())).map(b=>btn('book:'+b.id,(b.cover?'<img class="cover" src="'+b.cover+'" alt="'+esc(b.name)+'">':'<div class="cover default"><h2>'+esc(b.name)+'</h2><img src="'+b.pages[0].image+'"></div>')+meter(100*count(b)/b.pages.length,count(b)+' из '+b.pages.length),'book')).join('')||'Альбомы не найдены'
+}
+function gallery(album){
+ let list=album?pages().filter(x=>x.b===current):recent()
+ if(filter)list=list.filter(x=>filter===2?x.s.pct===100:x.s.at&&x.s.pct!==100)
+ if(sort==='level')list.sort((a,b)=>level(a.p)-level(b.p))
+ if(sort==='recent')list.sort((a,b)=>(b.s.at||0)-(a.s.at||0))
+ return '<div class="row"><h1>'+esc(album?current.name:'Мои работы')+'</h1>'+(album?meter(count(current)*100/current.pages.length,count(current)+' из '+current.pages.length):'')+'</div><div class="row"><div class="seg">'+['Все','В процессе','Готовые'].map((t,i)=>btn('filter:'+i,t,i===filter?'active':'')).join('')+'</div><select id="sort" aria-label="Сортировка"><option value="default">По порядку</option><option value="level">По сложности</option><option value="recent">По дате</option></select></div>'+grid(list)
+}
+function show(where){
+ serial++;shown=[];game=null;screen=where
+ let album=where==='album',content=''
+ if(where==='home'){
+ const list=recent(),x=list.find(t=>t.s.pct!==100)||pages().find(t=>t.s.pct!==100)||pages()[0]
+ content=x?'<div class="row"><h1>'+(x.s.at?'Продолжить':'Начать рисовать')+'</h1></div>'+btn('open:'+key(x.b,x.p),preview(x)+'<div><small>'+esc(x.b.name)+'</small><h2>'+esc(x.p.name)+'</h2>'+meter(x.s.pct||0)+'<span class="primary">'+icon('pen')+(x.s.pct===100?'Посмотреть':x.s.at?'Продолжить':'Начать')+'</span></div>','hero'):''
+ const other=list.filter(t=>t.p!==x?.p)
+ content+=other.length?'<div class="row"><h2>Недавние</h2>'+btn('art','Все работы ›')+'</div>'+grid(other.slice(0,3)):'<div class="row"><h2>Альбомы</h2>'+btn('import','＋ Добавить альбом')+'</div><p>Откройте файл .colorbook из «Файлов». Рисунки и прогресс хранятся на этом устройстве.</p>'+btn('books','Все альбомы ›')
+ }else if(where==='books')content='<div class="row"><h1>Альбомы</h1>'+btn('import','＋ Добавить альбом')+'</div><input id="search" type="search" placeholder="Поиск"><div class="grid" id="list"></div>'
+ else content=gallery(album)
+ app.innerHTML='<header>'+(album?btn('books',icon('back')+' Альбомы')+'<b>KsKsColors</b>'+ib('options','more','Меню альбома'):btn('home',icon('pen')+'KsKsColors','brand')+ib('settings','gear','Настройки'))+'</header><main>'+content+'</main><footer>'+['home','books','art'].map((k,i)=>btn(k,icon(k)+['Главная','Альбомы','Мои работы'][i],k===(album?'books':where)?'active':'')).join('')+'</footer>'
+ if($('list')){listBooks();$('search').oninput=e=>listBooks(e.target.value)}
+ if($('sort')){$('sort').value=sort;$('sort').onchange=e=>{sort=e.target.value;show(screen)}}
+ thumbnails(shown)
+}
+function draw(g,clean=false){
+ const {ctx,out,orig,map,p,left}=g
+ const tint=!clean&&prefs.light&&!g.erase?g.color:0
+ if(tint!==g.tint){
+  g.tint=tint
+  for(let i=0;i<map.length;i++)if(map[i]&&!has(g.bits,i))out[i]=blankPixel(g,i)
+ }
+ ctx.putImageData(g.pixels,0,0)
+ numbers(g,ctx,prefs.font)
+ let progress=pct(g.painted,g.total)
+ document.querySelector('.paint .meter').innerHTML='<progress max="100" value="'+progress+'"></progress><span>'+progress+'%</span>'
+ $('undo').disabled=!g.history.length;$('redo').disabled=!g.future.length
+ for(let el of $('palette').children){
+ let j=+el.dataset.color
+ el.classList.toggle('active',!g.erase&&g.color===j)
+ el.classList.toggle('complete',!p.areas.some(([c],a)=>c===j&&left[a]))
+ }
+ $('eraser').style.color=g.erase?'#06f':'#595960'
+}
+function save(g){
+ const k=key(g.b,g.p)
+ const s=states[k]={at:Date.now(),pct:pct(g.painted,g.total),bits:pack(g.bits)}
+ persist(k,s)
+}
+function change(g,i,on){
+ const id=g.map[i],sign=on?1:-1
+ g.bits[i>>3]^=1<<(i&7);g.painted+=sign;g.left[id]-=sign
+ g.out[i]=on?g.orig[i]:blankPixel(g,i)
+}
+function stroke(g,x,y){
+ const {p,id}=g,r=prefs.size/2
+ for(let yy=Math.max(0,Math.ceil(y-r));yy<=Math.min(p.h-1,y+r);yy++){
+ const dx=Math.sqrt(Math.max(0,r*r-(yy-y)**2))
+ for(let xx=Math.max(0,Math.ceil(x-dx));xx<=Math.min(p.w-1,x+dx);xx++){
+ let i=yy*p.w+xx
+ if(g.map[i]!==id||!!has(g.bits,i)!==g.erase)continue
+ change(g,i,!g.erase);g.delta.push(i)
+ }
+ }
+}
+function finish(g,cancel=false){
+ if(!g.id)return
+ const id=g.id;g.id=0
+ if(!g.delta.length)return
+ if(cancel){for(let i of g.delta)change(g,i,g.erase);draw(g);return}
+ if(!g.erase&&prefs.auto&&g.left[id]<=g.sizes[id]*.02)
+ for(let i=0;i<g.map.length;i++)if(g.map[i]===id&&!has(g.bits,i)){change(g,i,true);g.delta.push(i)}
+ g.history.push({indices:Uint32Array.from(g.delta),on:!g.erase})
+ if(g.history.length>60)g.history.shift()
+ g.delta=[];g.future=[];save(g);draw(g)
+ if(g.total===g.painted)toast('Готово! Рисунок сохранён')
+}
+function undo(g,redo){
+ finish(g)
+ const a=(redo?g.future:g.history).pop()
+ if(!a)return
+ for(let i of a.indices)change(g,i,redo?a.on:!a.on)
+ ;(redo?g.history:g.future).push(a);draw(g);save(g)
+}
+function controls(g){
+ const stage=$('stage'),c=g.canvas,touches=new Map()
+ let scale=1,tx=0,ty=0,fit=1,start,gesture=false,last
+ function transform(){
+ const w=c.width*scale,h=c.height*scale
+ tx=w<stage.clientWidth?(stage.clientWidth-w)/2:Math.min(0,Math.max(stage.clientWidth-w,tx))
+ ty=h<stage.clientHeight?(stage.clientHeight-h)/2:Math.min(0,Math.max(stage.clientHeight-h,ty))
+ c.style.transform='translate('+tx+'px,'+ty+'px) scale('+scale+')'
+ }
+ g.fit=()=>{fit=scale=Math.min(stage.clientWidth/c.width,stage.clientHeight/c.height);transform()}
+ g.fit()
+ const point=e=>{let b=stage.getBoundingClientRect();return [e.clientX-b.left,e.clientY-b.top]}
+ const pos=([x,y])=>[(x-tx)/scale,(y-ty)/scale]
+ function pair(){
+ let [[x,y],[a,b]]=touches.values()
+ return {mid:[(x+a)/2,(y+b)/2],distance:Math.max(1,Math.hypot(x-a,y-b))}
+ }
+ function zoom(z,origin,[x,y]){
+ scale=Math.min(fit*8,Math.max(fit,z));tx=x-origin[0]*scale;ty=y-origin[1]*scale;transform()
+ }
+ stage.onwheel=e=>{e.preventDefault();let m=point(e);zoom(scale*Math.exp(-e.deltaY*.002),pos(m),m)}
+ stage.onpointerdown=e=>{
+ if(e.button!==0||touches.size>=2)return
+ stage.setPointerCapture(e.pointerId);touches.set(e.pointerId,point(e))
+ if(touches.size===2){
+ clearTimeout(g.wrong);finish(g,true);gesture=true;let t=pair();start={...t,scale,origin:pos(t.mid)};return
+ }
+ const [x,y]=last=pos(point(e))
+ if(x<0||y<0||x>=c.width||y>=c.height)return
+ const id=g.map[Math.floor(y)*c.width+Math.floor(x)]
+ if(!id)return
+ if(!g.erase&&g.p.areas[id][0]!==g.color){
+ g.wrong=setTimeout(()=>{if(game===g&&!gesture)toast('Здесь нужен цвет № '+g.p.areas[id][0])},120)
+ return
+ }
+ g.id=id;g.delta=[];stroke(g,x,y);draw(g)
+ }
+ stage.onpointermove=e=>{
+ if(!touches.has(e.pointerId))return
+ touches.set(e.pointerId,point(e))
+ if(gesture){
+ if(touches.size===2){let t=pair();zoom(start.scale*t.distance/start.distance,start.origin,t.mid)}
+ return
+ }
+ if(!g.id)return
+ const [x,y]=pos(point(e)),[a,b]=last,len=Math.max(1,Math.ceil(Math.hypot(x-a,y-b)/(prefs.size*.24)))
+ for(let j=1;j<=len;j++)stroke(g,a+(x-a)*j/len,b+(y-b)*j/len)
+ last=[x,y]
+ if(!g.queued)g.queued=requestAnimationFrame(()=>{g.queued=0;if(g===game)draw(g)})
+ }
+ stage.onpointerup=stage.onpointercancel=stage.onlostpointercapture=e=>{
+ if(!touches.delete(e.pointerId))return
+ if(!gesture)finish(g)
+ if(!touches.size)gesture=false
+ }
+ stage.ondblclick=e=>e.preventDefault()
+ stage.oncontextmenu=e=>e.preventDefault()
+}
+async function openPage(k){
+ const {b,p,s}=pages().find(x=>key(x.b,x.p)===k)
+ const seq=++serial,img=await picture(p.image)
+ if(seq!==serial)return
+ prev=screen;screen='paint'
+ const g=game=Object.assign(sheet(p,s,img),{b,history:[],future:[],color:1,erase:false})
+ app.innerHTML='<header class="paint">'+btn('return',icon('back')+'<span>Галерея</span>','back','Назад')+'<b class="ellipsis">'+esc(p.name)+'</b>'+meter(0)+'<div class="flex"><button id="undo" aria-label="Отменить">'+icon('undo')+'</button><button id="redo" aria-label="Повторить">'+icon('redo')+'</button>'+ib('paintmenu','more','Действия')+'</div></header><div id="stage"></div><div class="tools"><div id="palette"></div><button id="eraser" aria-label="Ластик">'+icon('erase')+'</button><label>'+icon('pen')+'<input id="size" aria-label="Толщина" type="range" min="4" max="110" value="'+prefs.size+'"></label><label><span>Подсветка</span><input id="light" type="checkbox" aria-label="Подсветка"></label>'+ib('fit','fit','Во весь экран')+'</div>'
+ $('stage').append(g.canvas)
+ p.colors.forEach((v,i)=>{
+ if(!i)return
+ let el=document.createElement('button');el.className='swatch';el.dataset.color=i;el.textContent=i;el.style.background=v
+ const lum=[1,3,5].reduce((s,k,j)=>s+[.299,.587,.114][j]*parseInt(v.slice(k,k+2),16),0)
+ el.style.color=lum>145?'black':'white'
+ el.onclick=()=>{finish(g);g.color=i;g.erase=false;draw(g)}
+ $('palette').append(el)
+ })
+ $('eraser').onclick=()=>{finish(g);g.erase=!g.erase;draw(g)}
+ $('light').checked=prefs.light
+ $('light').onchange=e=>{prefs.light=e.target.checked;persist('prefs',prefs);draw(g)}
+ $('size').oninput=e=>{prefs.size=+e.target.value;persist('prefs',prefs)}
+ $('undo').onclick=()=>undo(g,false);$('redo').onclick=()=>undo(g,true)
+ controls(g);draw(g)
+}
+window.onresize=()=>game?.fit()
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&game)finish(game)})
+$('file').onchange=e=>{let f=e.target.files[0];e.target.value='';importBook(f)}
+function settings(){
+ modal('Настройки','<label>Подсветка<input type="checkbox" id="highlight"></label><label>Завершать область при 98%<input type="checkbox" id="auto"></label><label>Размер цифр<select id="font"><option value="14">Мелкие</option><option value="18">Средние</option><option value="24">Крупные</option></select></label><p>Рисуйте одним пальцем или стилусом. Двумя пальцами можно увеличить и переместить рисунок.</p><p>Альбомы хранятся на устройстве. Для резервной копии откройте альбом и выберите «•••» → «Экспорт с прогрессом».</p>')
+ for(let [id,k] of [['highlight','light'],['auto','auto'],['font','font']]){
+ const el=$(id);if(id==='font')el.value=prefs[k];else el.checked=prefs[k]
+ el.onchange=()=>{prefs[k]=id==='font'?+el.value:el.checked;persist('prefs',prefs);if(game){$('light').checked=prefs.light;draw(game)}}
+ }
+}
+document.onclick=async e=>{
+ const target=e.target.closest('[data-a]');if(!target)return
+ const [a,k]=target.dataset.a.split(':')
+ if(dlg.open)dlg.close()
+ switch(a){
+ case 'books':case 'home':case 'art':filter=0;show(a);break
+ case 'import':$('file').click();break
+ case 'book':current=books.find(t=>t.id===k);filter=0;show('album');break
+ case 'open':await openPage(k);break
+ case 'filter':filter=+k;show(screen);break
+ case 'settings':settings();break
+ case 'return':finish(game);show(prev);break
+ case 'fit':game.fit();break
+ case 'paintmenu':modal(game.p.name,btn('png','Скачать PNG')+btn('settings','Настройки')+btn('reset','Начать заново','red'));break
+ case 'png':draw(game,true);download(game.canvas.toDataURL(),game.p.id+'.png');draw(game);break
+ case 'reset':if(confirm('Удалить все штрихи на этом рисунке?')){
+ const id=key(game.b,game.p);delete states[id];persist(id,null);let back=prev;await openPage(id);prev=back
+ }break
+ case 'options':modal(current.name,'<p>'+current.pages.length+' стр. · Готово '+count(current)+'</p>'+btn('backup','Экспорт с прогрессом')+btn('resetbook','Сбросить прогресс','red')+(current.id!=='demo'?btn('remove','Удалить альбом','red'):''));break
+ case 'backup':backup(current);break
+ case 'remove':case 'resetbook':
+ if(!confirm((a==='remove'?'Удалить альбом и прогресс':'Сбросить прогресс всего альбома')+'? Действие необратимо.'))break
+ let keys=current.pages.map(p=>key(current,p))
+ if(a==='remove')keys.push('book:'+current.id)
+ await write(keys.map(k=>[k,null]));keys.forEach(k=>delete states[k])
+ if(a==='remove')books=books.filter(t=>t!==current)
+ filter=0;show(a==='remove'?'books':'album');break
+ }
+}
+async function boot(){
+ const r=indexedDB.open('ksks-colors',1)
+ r.onupgradeneeded=()=>r.result.createObjectStore('data')
+ db=await new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=no})
+ const tx=db.transaction('data'),os=tx.objectStore('data'),keys=os.getAllKeys(),vals=os.getAll()
+ await new Promise((ok,no)=>{tx.oncomplete=ok;tx.onabort=no})
+ keys.result.forEach((k,i)=>{
+ const v=vals.result[i]
+ if(k==='prefs')Object.assign(prefs,v)
+ else if(k.startsWith('book:'))books.push(v)
+ else states[k]=v
+ })
+ if(!books.some(b=>b.id==='demo'))books.push(await (await fetch('./demo.json')).json())
+ show('home')
+ if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>toast('Офлайн-режим недоступен'))
+}
+boot().catch(e=>{console.error(e);app.textContent='Не удалось загрузить данные. Проверьте доступ к хранилищу и подключение к интернету, затем обновите страницу.'})

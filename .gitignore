@@ -1,0 +1,3 @@
+*.colorbook
+.DS_Store
+private/
