@@ -7,7 +7,7 @@ const paths={
  art:'M2 4H22V20H2Z M3 18 9 11 14 16 17 13 22 18 M16 8h1v1h-1Z',
  back:'M15 4 7 12 15 20', undo:'M9 5 3 11 9 17 M3 11H15Q21 11 21 16V19',
  redo:'M15 5 21 11 15 17 M21 11H9Q3 11 3 16V19',more:'M5 12h.2M12 12h.2M19 12h.2',
- gear:'M10 2H14L15 5 18 6 21 6 23 10 20 12 21 16 18 20 15 19 14 22H10L9 19 6 20 3 18 3 15 1 12 3 9 3 6 7 6 9 5Z M16 12A4 4 0 1 1 8 12A4 4 0 1 1 16 12',
+ gear:'M10 4.5 10.5 2 13.5 2 14 4.5 15.89 5.28 18.01 3.87 20.13 5.99 18.72 8.11 19.5 10 22 10.5 22 13.5 19.5 14 18.72 15.89 20.13 18.01 18.01 20.13 15.89 18.72 14 19.5 13.5 22 10.5 22 10 19.5 8.11 18.72 5.99 20.13 3.87 18.01 5.28 15.89 4.5 14 2 13.5 2 10.5 4.5 10 5.28 8.11 3.87 5.99 5.99 3.87 8.11 5.28Z M15.5 12A3.5 3.5 0 1 1 8.5 12A3.5 3.5 0 1 1 15.5 12Z',
  fit:'M3 9V3H9 M15 3H21V9 M21 15V21H15 M9 21H3V15',
  erase:'M3 14 14 3 22 11 12 21H10Z M7 10 15 18M12 21H22'
 }
@@ -102,7 +102,8 @@ function ink(hex){
  return (0xff000000|((n&255)<<16)|(n&0xff00)|(n>>16))>>>0
 }
 function paintedPixel(g,id){
- return g.tint?0xff888888:g.inks[g.p.areas[id][0]]
+ const color=g.p.areas[id][0]
+ return g.tint&&g.tint!==color?0xff888888:g.inks[color]
 }
 // Adjacent color regions can share a boundary with no ink in the original frame.
 function blankPixel(g,i){
@@ -154,7 +155,11 @@ function card(x){
 }
 function grid(list){return list.length?'<div class="grid">'+list.map(card).join('')+'</div>':'<div class="empty">Здесь пока нет работ<br>'+btn('books','Перейти к альбомам')+'</div>'}
 function listBooks(q=''){
- $('list').innerHTML=books.filter(b=>b.name.toLowerCase().includes(q.toLowerCase())).map(b=>btn('book:'+b.id,(b.cover?'<img class="cover" src="'+b.cover+'" alt="'+esc(b.name)+'">':'<div class="cover default"><h2>'+esc(b.name)+'</h2><img src="'+b.pages[0].image+'"></div>')+meter(100*count(b)/b.pages.length,count(b)+' из '+b.pages.length),'book')).join('')||'Альбомы не найдены'
+ $('list').innerHTML=books.filter(b=>b.name.toLowerCase().includes(q.toLowerCase())).map(b=>{
+ const cover=btn('book:'+b.id,(b.cover?'<img class="cover" src="'+b.cover+'" alt="'+esc(b.name)+'">':'<div class="cover default"><h2>'+esc(b.name)+'</h2><img src="'+b.pages[0].image+'"></div>')+meter(100*count(b)/b.pages.length,count(b)+' из '+b.pages.length),'book')
+ const remove=b.id==='demo'?'':btn('remove:'+b.id,'Удалить','red',esc('Удалить альбом «'+b.name+'»'))
+ return '<div class="bookItem">'+cover+remove+'</div>'
+ }).join('')||'Альбомы не найдены'
 }
 function gallery(album){
  let list=album?pages().filter(x=>x.b===current):recent()
@@ -373,7 +378,6 @@ function pickColor(g,i,el){
   if(color===g.colors[i].toLowerCase())return
   g.colors[i]=color;g.inks[i]=ink(color);g.tint=null
   swatch(el,color);save(g);draw(g)
-  if(g.tint)toast('Цвет изменён. Отключите подсветку, чтобы увидеть результат.')
  }
  load(g.colors[i])
 }
@@ -441,7 +445,7 @@ penButtons()
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&game)finish(game)})
 $('file').onchange=e=>{let f=e.target.files[0];e.target.value='';importBook(f)}
 function settings(){
- modal('Настройки','<label>Подсветка<input type="checkbox" id="highlight"></label><label>Завершать область при 98%<input type="checkbox" id="auto"></label><label>Размер цифр<select id="font"><option value="14">Мелкие</option><option value="18">Средние</option><option value="24">Крупные</option></select></label><p>Повторное нажатие на выбранный номер меняет его цвет на всём рисунке. При подсветке белыми остаются места для выбранного номера. Отключите её, чтобы увидеть цвета.</p><p>Рисуйте одним пальцем или стилусом. Двумя пальцами можно увеличить и переместить рисунок.</p><p>Альбомы хранятся на устройстве. Для резервной копии откройте альбом и выберите «•••» → «Экспорт с прогрессом».</p>')
+ modal('Настройки','<label>Подсветка<input type="checkbox" id="highlight"></label><label>Завершать область при 98%<input type="checkbox" id="auto"></label><label>Размер цифр<select id="font"><option value="14">Мелкие</option><option value="18">Средние</option><option value="24">Крупные</option></select></label><p>Повторное нажатие на выбранный номер меняет его цвет на всём рисунке. При подсветке штрихи выбранного номера остаются цветными, а пустые участки — белыми. Остальные номера показаны серым. Отключите подсветку, чтобы увидеть все цвета.</p><p>Рисуйте одним пальцем или стилусом. Двумя пальцами можно увеличить и переместить рисунок.</p><p>Альбомы хранятся на устройстве. Для резервной копии откройте альбом и выберите «•••» → «Экспорт с прогрессом».</p>')
  for(let [id,k] of [['highlight','light'],['auto','auto'],['font','font']]){
  const el=$(id);if(id==='font')el.value=prefs[k];else el.checked=prefs[k]
  el.onchange=()=>{prefs[k]=id==='font'?+el.value:el.checked;persist('prefs',prefs);if(game){$('light').checked=prefs.light;draw(game)}}
@@ -467,13 +471,25 @@ document.onclick=async e=>{
  }break
  case 'options':modal(current.name,'<p>'+current.pages.length+' стр. · Готово '+count(current)+'</p>'+btn('backup','Экспорт с прогрессом')+btn('resetbook','Сбросить прогресс','red')+(current.id!=='demo'?btn('remove','Удалить альбом','red'):''));break
  case 'backup':backup(current);break
- case 'remove':case 'resetbook':
- if(!confirm((a==='remove'?'Удалить альбом и прогресс':'Сбросить прогресс всего альбома')+'? Действие необратимо.'))break
- let keys=current.pages.map(p=>key(current,p))
- if(a==='remove')keys.push('book:'+current.id)
- await write(keys.map(k=>[k,null]));keys.forEach(k=>delete states[k])
- if(a==='remove')books=books.filter(t=>t!==current)
- filter=0;show(a==='remove'?'books':'album');break
+ case 'remove':case 'resetbook':{
+ const remove=a==='remove',book=k?books.find(b=>b.id===k):current
+ if(!book||remove&&book.id==='demo')break
+ const question=remove?'Удалить альбом «'+book.name+'» и весь его прогресс с этого устройства? Файл в «Файлах» останется.':'Сбросить прогресс всего альбома?'
+ if(!confirm(question+' Действие необратимо.'))break
+ const keys=book.pages.map(p=>key(book,p))
+ if(remove)keys.push('book:'+book.id)
+ try{await write(keys.map(k=>[k,null]))}
+ catch{toast(remove?'Не удалось удалить альбом':'Не удалось сбросить прогресс');break}
+ keys.forEach(k=>delete states[k])
+ if(remove){
+ books=books.filter(b=>b!==book)
+ if(current===book)current=null
+ if(screen==='books')listBooks($('search').value)
+ else if(screen==='album'&&!current){filter=0;show('books')}
+ toast('Альбом удалён')
+ }else{filter=0;show('album')}
+ break
+ }
  }
 }
 async function boot(){
