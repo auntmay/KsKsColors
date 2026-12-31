@@ -72,7 +72,7 @@ async function importBook(f){
  if(bits.length!==Math.ceil(w*h/8))throw Error()
  let n=0,total=0
  for(let i=0;i<m.length;i++)if(m[i]){total++;if(has(bits,i))n++}
- data[k]={bits:s.bits,at:Number(s.at)||Date.now(),pct:pct(n,total)}
+ data[k]={colors:paletteFor(p,s),bits:s.bits,at:Number(s.at)||Date.now(),pct:pct(n,total)}
  }
  }
  const old=books.find(t=>t.id===id)
@@ -94,33 +94,43 @@ function backup(b){
 const count=b=>b.pages.filter(p=>state(b,p).pct===100).length
 const level=p=>p.areas.length>90?3:p.areas.length>35?2:1
 const has=(bits,i)=>bits[i>>3]&(1<<(i&7))
+function paletteFor(p,s){
+ return p.colors.map((v,i)=>i&&typeof s.colors?.[i]==='string'&&/^#[a-f0-9]{6}$/i.test(s.colors[i])?s.colors[i]:v)
+}
+function ink(hex){
+ const n=parseInt(hex.slice(1),16)
+ return (0xff000000|((n&255)<<16)|(n&0xff00)|(n>>16))>>>0
+}
+function paintedPixel(g,id){
+ return g.tint?0xff888888:g.inks[g.p.areas[id][0]]
+}
 // Adjacent color regions can share a boundary with no ink in the original frame.
 function blankPixel(g,i){
  const {map,p}=g,id=map[i],w=p.w
  if((i%w&&map[i-1]&&map[i-1]!==id)||(i>=w&&map[i-w]&&map[i-w]!==id))return 0xff80776f
- return g.tint===p.areas[id][0]?0xffffe8d4:0xffffffff
+ return g.tint&&g.tint!==p.areas[id][0]?0xffb0b0b0:0xffffffff
 }
 function sheet(p,s,img){
  const map=decode(p),canvas=document.createElement('canvas'),n=map.length
  canvas.width=p.w;canvas.height=p.h
  const ctx=canvas.getContext('2d',{willReadFrequently:true})
  ctx.drawImage(img,0,0)
- const pixels=ctx.getImageData(0,0,p.w,p.h),out=new Uint32Array(pixels.data.buffer),orig=out.slice()
+ const pixels=ctx.getImageData(0,0,p.w,p.h),out=new Uint32Array(pixels.data.buffer),colors=paletteFor(p,s),inks=colors.map(ink)
  const bits=s.bits?unpack(s.bits):new Uint8Array(Math.ceil(n/8)),left=new Int32Array(p.areas.length),sizes=left.slice()
  let total=0,painted=0;const blank={map,p,tint:0}
  for(let i=0;i<n;i++){
  let id=map[i]
  if(!id)continue
  total++;sizes[id]++
- if(has(bits,i))painted++
+ if(has(bits,i)){painted++;out[i]=inks[p.areas[id][0]]}
  else{left[id]++;out[i]=blankPixel(blank,i)}
  }
- return {map,canvas,ctx,pixels,out,orig,bits,left,sizes,total,painted,p}
+ return {map,canvas,ctx,pixels,out,colors,inks,bits,left,sizes,total,painted,p}
 }
 function numbers(g,ctx,font){
  ctx.font='600 '+font+'px Arial';ctx.textAlign='center';ctx.textBaseline='middle'
  ctx.lineWidth=3;ctx.strokeStyle='#ffffffd9';ctx.fillStyle='#484852'
- g.p.areas.forEach(([c,x,y],j)=>{if(g.left[j]){ctx.strokeText(c,x,y);ctx.fillText(c,x,y)}})
+ g.p.areas.forEach(([c,x,y],j)=>{if(g.left[j]&&(!g.tint||c===g.tint)){ctx.strokeText(c,x,y);ctx.fillText(c,x,y)}})
 }
 async function thumbnails(list){
  const seq=serial
@@ -169,11 +179,11 @@ function show(where){
  thumbnails(shown)
 }
 function draw(g,clean=false){
- const {ctx,out,orig,map,p,left}=g
+ const {ctx,out,map,p,left}=g
  const tint=!clean&&prefs.light&&!g.erase?g.color:0
  if(tint!==g.tint){
   g.tint=tint
-  for(let i=0;i<map.length;i++)if(map[i]&&!has(g.bits,i))out[i]=blankPixel(g,i)
+  for(let i=0;i<map.length;i++)if(map[i])out[i]=has(g.bits,i)?paintedPixel(g,map[i]):blankPixel(g,i)
  }
  ctx.putImageData(g.pixels,0,0)
  numbers(g,ctx,prefs.font)
@@ -189,13 +199,13 @@ function draw(g,clean=false){
 }
 function save(g){
  const k=key(g.b,g.p)
- const s=states[k]={at:Date.now(),pct:pct(g.painted,g.total),bits:pack(g.bits)}
+ const s=states[k]={colors:g.colors.slice(),at:Date.now(),pct:pct(g.painted,g.total),bits:pack(g.bits)}
  persist(k,s)
 }
 function change(g,i,on){
  const id=g.map[i],sign=on?1:-1
  g.bits[i>>3]^=1<<(i&7);g.painted+=sign;g.left[id]-=sign
- g.out[i]=on?g.orig[i]:blankPixel(g,i)
+ g.out[i]=on?paintedPixel(g,id):blankPixel(g,i)
 }
 function stroke(g,x,y){
  const {p,id}=g,r=prefs.size/2
@@ -229,7 +239,7 @@ function undo(g,redo){
 }
 function controls(g){
  const stage=$('stage'),c=g.canvas,touches=new Map()
- let scale=1,tx=0,ty=0,fit=1,start,gesture=false,last
+ let pen=null,scale=1,tx=0,ty=0,fit=1,start,gesture=false,last
  function transform(){
  const w=c.width*scale,h=c.height*scale
  tx=w<stage.clientWidth?(stage.clientWidth-w)/2:Math.min(0,Math.max(stage.clientWidth-w,tx))
@@ -249,14 +259,34 @@ function controls(g){
  }
  stage.onwheel=e=>{e.preventDefault();let m=point(e);zoom(scale*Math.exp(-e.deltaY*.002),pos(m),m)}
  stage.onpointerdown=e=>{
- if(e.button!==0||touches.size>=2)return
+ if(pen!==null||e.button!==0)return
+ if(e.pointerType==='pen'){
+  // Resting a hand must not turn a pen stroke into a pinch.
+  e.preventDefault()
+  clearTimeout(g.wrong)
+  finish(g,true);touches.clear();gesture=false;pen=e.pointerId
+ }
+ if(touches.size>=2)return
  stage.setPointerCapture(e.pointerId);touches.set(e.pointerId,point(e))
  if(touches.size===2){
  clearTimeout(g.wrong);finish(g,true);gesture=true;let t=pair();start={...t,scale,origin:pos(t.mid)};return
  }
- const [x,y]=last=pos(point(e))
+ let [x,y]=last=pos(point(e))
  if(x<0||y<0||x>=c.width||y>=c.height)return
- const id=g.map[Math.floor(y)*c.width+Math.floor(x)]
+ let id=g.map[Math.floor(y)*c.width+Math.floor(x)]
+ // A tip landing on ink may start on the nearest matching pixel.
+ if(pen!==null&&!id){
+  let best=Math.min(12,5/scale)**2
+  const r=Math.ceil(Math.sqrt(best))
+  for(let j=Math.max(0,Math.floor(y)-r);j<=Math.min(c.height-1,y+r);j++)
+   for(let i=Math.max(0,Math.floor(x)-r);i<=Math.min(c.width-1,x+r);i++){
+    const a=g.map[j*c.width+i],d=(i+.5-x)**2+(j+.5-y)**2
+    if(a&&d<=best&&(g.erase||g.p.areas[a][0]===g.color)){
+     best=d;id=a;last=[i,j]
+    }
+   }
+  ;[x,y]=last
+ }
  if(!id)return
  if(!g.erase&&g.p.areas[id][0]!==g.color){
  g.wrong=setTimeout(()=>{if(game===g&&!gesture)toast('Здесь нужен цвет № '+g.p.areas[id][0])},120)
@@ -278,6 +308,7 @@ function controls(g){
  if(!g.queued)g.queued=requestAnimationFrame(()=>{g.queued=0;if(g===game)draw(g)})
  }
  stage.onpointerup=stage.onpointercancel=stage.onlostpointercapture=e=>{
+ if(e.pointerId===pen)pen=null
  if(!touches.delete(e.pointerId))return
  if(!gesture)finish(g)
  if(!touches.size)gesture=false
@@ -285,6 +316,68 @@ function controls(g){
  stage.ondblclick=e=>e.preventDefault()
  stage.oncontextmenu=e=>e.preventDefault()
 }
+function swatch(el,v){
+ el.style.background=v
+ const lum=[1,3,5].reduce((s,k,j)=>s+[.299,.587,.114][j]*parseInt(v.slice(k,k+2),16),0)
+ el.style.color=lum>145?'black':'white'
+}
+function pickColor(g,i,el){
+ dlg.innerHTML='<div class="row"><h3>Цвет № '+i+'</h3>'+btn('close','Отмена')+'</div>'+
+ '<div id="wheel"><i></i></div><label>Яркость<input id="value" type="range" min="0" max="255"></label>'+
+ '<div class="row"><b id="sample"></b><input id="hex" maxlength="7" aria-label="HEX" spellcheck="false"></div>'+
+ '<p>Изменятся все участки № '+i+' на этом рисунке, включая закрашенные.</p>'+
+ '<div class="row"><button id="defaultColor">Исходный цвет</button><button class="primary" id="applyColor">Применить</button></div>'
+ dlg.showModal()
+ const wheel=$('wheel'),value=$('value'),hex=$('hex'),apply=$('applyColor')
+ let h,s,color,pointer=null
+ function update(){
+  const v=+value.value
+  const channel=n=>{
+   const k=(n+h*6)%6
+   return Math.round(v*(1-s*Math.max(0,Math.min(k,4-k,1)))).toString(16).padStart(2,'0')
+  }
+  color='#'+[5,3,1].map(channel).join('')
+  hex.value=color.toUpperCase();apply.disabled=false
+  $('sample').style.background=color
+  wheel.style.setProperty('--shade',1-v/255)
+  wheel.firstChild.style.left=(50+50*s*Math.sin(h*2*Math.PI))+'%'
+  wheel.firstChild.style.top=(50-50*s*Math.cos(h*2*Math.PI))+'%'
+ }
+ function load(v){
+  const [r,g,b]=[1,3,5].map(k=>parseInt(v.slice(k,k+2),16))
+  const m=Math.max(r,g,b),d=m-Math.min(r,g,b)
+  h=d?((m===r?(g-b)/d:m===g?2+(b-r)/d:4+(r-g)/d)+6)%6/6:0
+  s=m?d/m:0;value.value=m;update()
+ }
+ function move(e){
+  if(e.pointerId!==pointer)return
+  const rect=wheel.getBoundingClientRect(),x=e.clientX-rect.left-rect.width/2,y=e.clientY-rect.top-rect.height/2
+  h=(1+Math.atan2(x,-y)/(2*Math.PI))%1
+  s=Math.min(1,2*Math.hypot(x,y)/rect.width);update()
+ }
+ wheel.onpointerdown=e=>{
+  if(pointer!==null)return
+  pointer=e.pointerId;wheel.setPointerCapture(pointer);move(e)
+ }
+ wheel.onpointermove=move
+ wheel.onlostpointercapture=e=>{if(pointer===e.pointerId)pointer=null}
+ value.oninput=update
+ hex.oninput=()=>{
+  const v=hex.value.replace(/^#/,'')
+  if(/^[a-f0-9]{6}$/i.test(v))load('#'+v)
+  else apply.disabled=true
+ }
+ $('defaultColor').onclick=()=>load(g.p.colors[i])
+ apply.onclick=()=>{
+  dlg.close()
+  if(color===g.colors[i].toLowerCase())return
+  g.colors[i]=color;g.inks[i]=ink(color);g.tint=null
+  swatch(el,color);save(g);draw(g)
+  if(g.tint)toast('Цвет изменён. Отключите подсветку, чтобы увидеть результат.')
+ }
+ load(g.colors[i])
+}
+
 async function openPage(k){
  const {b,p,s}=pages().find(x=>key(x.b,x.p)===k)
  const seq=++serial,img=await picture(p.image)
@@ -293,12 +386,15 @@ async function openPage(k){
  const g=game=Object.assign(sheet(p,s,img),{b,history:[],future:[],color:1,erase:false})
  app.innerHTML='<header class="paint">'+btn('return',icon('back')+'<span>Галерея</span>','back','Назад')+'<b class="ellipsis">'+esc(p.name)+'</b>'+meter(0)+'<div class="flex"><button id="undo" aria-label="Отменить">'+icon('undo')+'</button><button id="redo" aria-label="Повторить">'+icon('redo')+'</button>'+ib('paintmenu','more','Действия')+'</div></header><div id="stage"></div><div class="tools"><div id="palette"></div><button id="eraser" aria-label="Ластик">'+icon('erase')+'</button><label>'+icon('pen')+'<input id="size" aria-label="Толщина" type="range" min="4" max="110" value="'+prefs.size+'"></label><label><span>Подсветка</span><input id="light" type="checkbox" aria-label="Подсветка"></label>'+ib('fit','fit','Во весь экран')+'</div>'
  $('stage').append(g.canvas)
- p.colors.forEach((v,i)=>{
+ g.colors.forEach((v,i)=>{
  if(!i)return
- let el=document.createElement('button');el.className='swatch';el.dataset.color=i;el.textContent=i;el.style.background=v
- const lum=[1,3,5].reduce((s,k,j)=>s+[.299,.587,.114][j]*parseInt(v.slice(k,k+2),16),0)
- el.style.color=lum>145?'black':'white'
- el.onclick=()=>{finish(g);g.color=i;g.erase=false;draw(g)}
+ let el=document.createElement('button');el.className='swatch';el.dataset.color=i;el.textContent=i;swatch(el,v)
+ el.title='Нажмите выбранный номер ещё раз, чтобы изменить цвет'
+ el.onclick=()=>{
+  finish(g)
+  if(!g.erase&&g.color===i)return pickColor(g,i,el)
+  g.color=i;g.erase=false;draw(g)
+ }
  $('palette').append(el)
  })
  $('eraser').onclick=()=>{finish(g);g.erase=!g.erase;draw(g)}
@@ -309,10 +405,43 @@ async function openPage(k){
  controls(g);draw(g)
 }
 window.onresize=()=>game?.fit()
+// Some pen taps on controls end with pointerup but no synthesized click.
+// Prefer the native click, including keyboard activation and scrolling.
+function penButtons(){
+ let down,pending
+ const button=e=>e.target.closest('button:not(:disabled)')
+ document.addEventListener('pointerdown',e=>{
+  if(e.pointerType!=='pen'||e.button!==0)return
+  pending=null
+  down={id:e.pointerId,x:e.clientX,y:e.clientY,el:button(e)}
+ },true)
+ document.addEventListener('pointercancel',e=>{
+  if(down?.id===e.pointerId)down=null
+ },true)
+ document.addEventListener('click',e=>{
+  if(pending&&button(e)===pending.el){
+   if(pending.sent&&e.isTrusted){e.preventDefault();e.stopImmediatePropagation()}
+   pending=null
+  }
+ },true)
+ document.addEventListener('pointerup',e=>{
+  if(down?.id!==e.pointerId)return
+  const tap=down;down=null
+  if(!tap.el||tap.el!==button(e)||Math.hypot(e.clientX-tap.x,e.clientY-tap.y)>9)return
+  pending=tap
+  setTimeout(()=>{
+   if(pending!==tap||!tap.el.isConnected||dlg.open&&!dlg.contains(tap.el))return
+   tap.el.click()
+   tap.sent=true;pending=tap
+   setTimeout(()=>{if(pending===tap)pending=null},350)
+  },100)
+ },true)
+}
+penButtons()
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&game)finish(game)})
 $('file').onchange=e=>{let f=e.target.files[0];e.target.value='';importBook(f)}
 function settings(){
- modal('Настройки','<label>Подсветка<input type="checkbox" id="highlight"></label><label>Завершать область при 98%<input type="checkbox" id="auto"></label><label>Размер цифр<select id="font"><option value="14">Мелкие</option><option value="18">Средние</option><option value="24">Крупные</option></select></label><p>Рисуйте одним пальцем или стилусом. Двумя пальцами можно увеличить и переместить рисунок.</p><p>Альбомы хранятся на устройстве. Для резервной копии откройте альбом и выберите «•••» → «Экспорт с прогрессом».</p>')
+ modal('Настройки','<label>Подсветка<input type="checkbox" id="highlight"></label><label>Завершать область при 98%<input type="checkbox" id="auto"></label><label>Размер цифр<select id="font"><option value="14">Мелкие</option><option value="18">Средние</option><option value="24">Крупные</option></select></label><p>Повторное нажатие на выбранный номер меняет его цвет на всём рисунке. При подсветке белыми остаются места для выбранного номера. Отключите её, чтобы увидеть цвета.</p><p>Рисуйте одним пальцем или стилусом. Двумя пальцами можно увеличить и переместить рисунок.</p><p>Альбомы хранятся на устройстве. Для резервной копии откройте альбом и выберите «•••» → «Экспорт с прогрессом».</p>')
  for(let [id,k] of [['highlight','light'],['auto','auto'],['font','font']]){
  const el=$(id);if(id==='font')el.value=prefs[k];else el.checked=prefs[k]
  el.onchange=()=>{prefs[k]=id==='font'?+el.value:el.checked;persist('prefs',prefs);if(game){$('light').checked=prefs.light;draw(game)}}
@@ -333,7 +462,7 @@ document.onclick=async e=>{
  case 'fit':game.fit();break
  case 'paintmenu':modal(game.p.name,btn('png','Скачать PNG')+btn('settings','Настройки')+btn('reset','Начать заново','red'));break
  case 'png':draw(game,true);download(game.canvas.toDataURL(),game.p.id+'.png');draw(game);break
- case 'reset':if(confirm('Удалить все штрихи на этом рисунке?')){
+ case 'reset':if(confirm('Удалить все штрихи и вернуть исходные цвета рисунка?')){
  const id=key(game.b,game.p);delete states[id];persist(id,null);let back=prev;await openPage(id);prev=back
  }break
  case 'options':modal(current.name,'<p>'+current.pages.length+' стр. · Готово '+count(current)+'</p>'+btn('backup','Экспорт с прогрессом')+btn('resetbook','Сбросить прогресс','red')+(current.id!=='demo'?btn('remove','Удалить альбом','red'):''));break
