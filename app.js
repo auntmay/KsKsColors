@@ -16,7 +16,7 @@ const esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll
 const btn=(a,t,cl='',label='')=>'<button data-a="'+a+'" class="'+cl+'" '+(label?'aria-label="'+label+'"':'')+'>'+t+'</button>'
 const ib=(a,i,t)=>btn(a,icon(i),'',t)
 const meter=(v,t=v+'%')=>'<div class="meter"><progress max="100" value="'+v+'"></progress><span>'+t+'</span></div>'
-let timer,db,books=[],states={},prefs={light:true,size:32,auto:true,font:18},screen='home',current,filter=0,sort='default',game,prev,serial=0
+let timer,db,books=[],states={},prefs={light:true,lightMode:"gray",size:32,auto:true,font:18},screen='home',current,filter=0,sort='default',game,prev,serial=0
 function toast(s){$('toast').textContent=s;clearTimeout(timer);timer=setTimeout(()=>$('toast').textContent='',2500)}
 function modal(t,s){dlg.innerHTML='<div class="row"><h3>'+esc(t)+'</h3>'+btn('close','Готово')+'</div>'+s;dlg.showModal()}
 function write(entries){
@@ -101,15 +101,31 @@ function ink(hex){
  const n=parseInt(hex.slice(1),16)
  return (0xff000000|((n&255)<<16)|(n&0xff00)|(n>>16))>>>0
 }
+// Blend each palette entry once, keeping the brush loop free of color math.
+function mutedInk(rgb,base,weight){
+ const channel=shift=>Math.round(base*(1-weight)+((rgb>>>shift)&255)*weight)
+ return (0xff000000|channel(16)<<16|channel(8)<<8|channel(0))>>>0
+}
 function paintedPixel(g,id){
  const color=g.p.areas[id][0]
- return g.tint&&g.tint!==color?0xff888888:g.inks[color]
+ return g.tint&&g.tint!==color?(g.muted?g.muted[color]:0xff888888):g.inks[color]
 }
 // Adjacent color regions can share a boundary with no ink in the original frame.
 function blankPixel(g,i){
  const {map,p}=g,id=map[i],w=p.w
  if((i%w&&map[i-1]&&map[i-1]!==id)||(i>=w&&map[i-w]&&map[i-w]!==id))return 0xff80776f
- return g.tint&&g.tint!==p.areas[id][0]?0xffb0b0b0:0xffffffff
+ const color=p.areas[id][0]
+ if(!g.tint||g.tint===color)return 0xffffffff
+ return g.pale?g.pale[color]:0xffb0b0b0
+}
+// Keep original color indices for painting and backups. Only display numbers change.
+function paletteOrder(p){
+ const counts=p.colors.map(()=>0)
+ for(let j=1;j<p.areas.length;j++)counts[p.areas[j][0]]++
+ const order=p.colors.map((_,i)=>i).slice(1).sort((a,b)=>counts[b]-counts[a]||a-b)
+ const labels=[0]
+ order.forEach((i,j)=>labels[i]=j+1)
+ return {order,labels}
 }
 function sheet(p,s,img){
  const map=decode(p),canvas=document.createElement('canvas'),n=map.length
@@ -126,12 +142,12 @@ function sheet(p,s,img){
  if(has(bits,i)){painted++;out[i]=inks[p.areas[id][0]]}
  else{left[id]++;out[i]=blankPixel(blank,i)}
  }
- return {map,canvas,ctx,pixels,out,colors,inks,bits,left,sizes,total,painted,p}
+ return {...paletteOrder(p),map,canvas,ctx,pixels,out,colors,inks,bits,left,sizes,total,painted,p}
 }
 function numbers(g,ctx,font){
  ctx.font='600 '+font+'px Arial';ctx.textAlign='center';ctx.textBaseline='middle'
  ctx.lineWidth=3;ctx.strokeStyle='#ffffffd9';ctx.fillStyle='#484852'
- g.p.areas.forEach(([c,x,y],j)=>{if(g.left[j]&&(!g.tint||c===g.tint)){ctx.strokeText(c,x,y);ctx.fillText(c,x,y)}})
+ g.p.areas.forEach(([c,x,y],j)=>{if(g.left[j]&&(!g.tint||c===g.tint)){ctx.strokeText(g.labels[c],x,y);ctx.fillText(g.labels[c],x,y)}})
 }
 async function thumbnails(list){
  const seq=serial
@@ -186,7 +202,10 @@ function show(where){
 function draw(g,clean=false){
  const {ctx,out,map,p,left}=g
  const tint=!clean&&prefs.light&&!g.erase?g.color:0
- if(tint!==g.tint){
+ const colored=!!tint&&prefs.lightMode==='color'
+ if(tint!==g.tint||colored!==!!g.muted){
+  g.muted=colored?g.inks.map(c=>mutedInk(c,136,.5)):null
+  g.pale=colored?g.inks.map(c=>mutedInk(c,202,.24)):null
   g.tint=tint
   for(let i=0;i<map.length;i++)if(map[i])out[i]=has(g.bits,i)?paintedPixel(g,map[i]):blankPixel(g,i)
  }
@@ -294,7 +313,7 @@ function controls(g){
  }
  if(!id)return
  if(!g.erase&&g.p.areas[id][0]!==g.color){
- g.wrong=setTimeout(()=>{if(game===g&&!gesture)toast('Здесь нужен цвет № '+g.p.areas[id][0])},120)
+ g.wrong=setTimeout(()=>{if(game===g&&!gesture)toast('Здесь нужен цвет № '+g.labels[g.p.areas[id][0]])},120)
  return
  }
  g.id=id;g.delta=[];stroke(g,x,y);draw(g)
@@ -327,10 +346,10 @@ function swatch(el,v){
  el.style.color=lum>145?'black':'white'
 }
 function pickColor(g,i,el){
- dlg.innerHTML='<div class="row"><h3>Цвет № '+i+'</h3>'+btn('close','Отмена')+'</div>'+
+ dlg.innerHTML='<div class="row"><h3>Цвет № '+g.labels[i]+'</h3>'+btn('close','Отмена')+'</div>'+
  '<div id="wheel"><i></i></div><label>Яркость<input id="value" type="range" min="0" max="255"></label>'+
  '<div class="row"><b id="sample"></b><input id="hex" maxlength="7" aria-label="HEX" spellcheck="false"></div>'+
- '<p>Изменятся все участки № '+i+' на этом рисунке, включая закрашенные.</p>'+
+ '<p>Изменятся все участки № '+g.labels[i]+' на этом рисунке, включая закрашенные.</p>'+
  '<div class="row"><button id="defaultColor">Исходный цвет</button><button class="primary" id="applyColor">Применить</button></div>'
  dlg.showModal()
  const wheel=$('wheel'),value=$('value'),hex=$('hex'),apply=$('applyColor')
@@ -387,12 +406,12 @@ async function openPage(k){
  const seq=++serial,img=await picture(p.image)
  if(seq!==serial)return
  prev=screen;screen='paint'
- const g=game=Object.assign(sheet(p,s,img),{b,history:[],future:[],color:1,erase:false})
- app.innerHTML='<header class="paint">'+btn('return',icon('back')+'<span>Галерея</span>','back','Назад')+'<b class="ellipsis">'+esc(p.name)+'</b>'+meter(0)+'<div class="flex"><button id="undo" aria-label="Отменить">'+icon('undo')+'</button><button id="redo" aria-label="Повторить">'+icon('redo')+'</button>'+ib('paintmenu','more','Действия')+'</div></header><div id="stage"></div><div class="tools"><div id="palette"></div><button id="eraser" aria-label="Ластик">'+icon('erase')+'</button><label>'+icon('pen')+'<input id="size" aria-label="Толщина" type="range" min="4" max="110" value="'+prefs.size+'"></label><label><span>Подсветка</span><input id="light" type="checkbox" aria-label="Подсветка"></label>'+ib('fit','fit','Во весь экран')+'</div>'
+ const g=game=Object.assign(sheet(p,s,img),{b,history:[],future:[],erase:false})
+ g.color=g.order[0]
+ app.innerHTML='<header class="paint">'+btn('return',icon('back')+'<span>Галерея</span>','back','Назад')+'<b class="ellipsis">'+esc(p.name)+'</b>'+meter(0)+'<div class="flex"><button id="undo" aria-label="Отменить">'+icon('undo')+'</button><button id="redo" aria-label="Повторить">'+icon('redo')+'</button>'+ib('paintmenu','more','Действия')+'</div></header><div id="stage"></div><div class="tools"><div id="palette"></div><button id="eraser" aria-label="Ластик">'+icon('erase')+'</button><label>'+icon('pen')+'<input id="size" aria-label="Толщина" type="range" min="4" max="110" value="'+prefs.size+'"></label><label><span>Подсветка</span><input id="light" type="checkbox" aria-label="Подсветка"></label>'+ib('lightMode','gear','Тип подсветки')+ib('fit','fit','Во весь экран')+'</div>'
  $('stage').append(g.canvas)
- g.colors.forEach((v,i)=>{
- if(!i)return
- let el=document.createElement('button');el.className='swatch';el.dataset.color=i;el.textContent=i;swatch(el,v)
+ g.order.forEach(i=>{
+ let el=document.createElement('button');el.className='swatch';el.dataset.color=i;el.textContent=g.labels[i];swatch(el,g.colors[i])
  el.title='Нажмите выбранный номер ещё раз, чтобы изменить цвет'
  el.onclick=()=>{
   finish(g)
@@ -444,8 +463,27 @@ function penButtons(){
 penButtons()
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&game)finish(game)})
 $('file').onchange=e=>{let f=e.target.files[0];e.target.value='';importBook(f)}
+const lightModes={gray:'Чёрно-белая',color:'Приглушённая цветная'}
+function chooseLightMode(fromSettings){
+ const options=Object.entries(lightModes).map(([mode,title])=>
+  '<button class="lightOption" data-mode="'+mode+'" aria-pressed="'+(prefs.lightMode===mode)+'">'+
+  '<span class="preview" aria-hidden="true"></span>'+title+'</button>').join('')
+ modal('Тип подсветки',options)
+ const back=()=>{dlg.close();if(fromSettings)settings()}
+ if(fromSettings){
+  dlg.querySelector('[data-a="close"]').onclick=e=>{e.stopPropagation();back()}
+ }
+ for(const option of dlg.querySelectorAll('[data-mode]')){
+  option.onclick=()=>{
+   prefs.lightMode=option.dataset.mode
+   persist('prefs',prefs)
+   if(game)draw(game)
+   back()
+  }
+ }
+}
 function settings(){
- modal('Настройки','<label>Подсветка<input type="checkbox" id="highlight"></label><label>Завершать область при 98%<input type="checkbox" id="auto"></label><label>Размер цифр<select id="font"><option value="14">Мелкие</option><option value="18">Средние</option><option value="24">Крупные</option></select></label><p>Повторное нажатие на выбранный номер меняет его цвет на всём рисунке. При подсветке штрихи выбранного номера остаются цветными, а пустые участки — белыми. Остальные номера показаны серым. Отключите подсветку, чтобы увидеть все цвета.</p><p>Рисуйте одним пальцем или стилусом. Двумя пальцами можно увеличить и переместить рисунок.</p><p>Альбомы хранятся на устройстве. Для резервной копии откройте альбом и выберите «•••» → «Экспорт с прогрессом».</p>')
+ modal('Настройки','<label>Подсветка<input type="checkbox" id="highlight"></label>'+btn('lightMode:settings','Тип подсветки<span>'+lightModes[prefs.lightMode]+' ›</span>')+'<label>Завершать область при 98%<input type="checkbox" id="auto"></label><label>Размер цифр<select id="font"><option value="14">Мелкие</option><option value="18">Средние</option><option value="24">Крупные</option></select></label><p>Повторное нажатие на выбранный номер меняет его цвет на всём рисунке. При подсветке штрихи выбранного номера остаются цветными, а пустые участки — белыми. Остальные номера показаны серым или приглушёнными цветами. Отключите подсветку, чтобы увидеть все цвета.</p><p>Рисуйте одним пальцем или стилусом. Двумя пальцами можно увеличить и переместить рисунок.</p><p>Альбомы хранятся на устройстве. Для резервной копии откройте альбом и выберите «•••» → «Экспорт с прогрессом».</p>')
  for(let [id,k] of [['highlight','light'],['auto','auto'],['font','font']]){
  const el=$(id);if(id==='font')el.value=prefs[k];else el.checked=prefs[k]
  el.onchange=()=>{prefs[k]=id==='font'?+el.value:el.checked;persist('prefs',prefs);if(game){$('light').checked=prefs.light;draw(game)}}
@@ -462,6 +500,7 @@ document.onclick=async e=>{
  case 'open':await openPage(k);break
  case 'filter':filter=+k;show(screen);break
  case 'settings':settings();break
+ case 'lightMode':chooseLightMode(k==='settings');break
  case 'return':finish(game);show(prev);break
  case 'fit':game.fit();break
  case 'paintmenu':modal(game.p.name,btn('png','Скачать PNG')+btn('settings','Настройки')+btn('reset','Начать заново','red'));break
